@@ -187,6 +187,7 @@ class DeepfakeApp:
             fg="#cbd5e1",
             bg="#1e293b",
             justify=tk.CENTER,
+            wraplength=440,
         )
         self.result_details.pack()
 
