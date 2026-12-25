@@ -294,3 +294,43 @@ class TestRegressionFixes:
 
         assert calls == 1
         assert len(set(results)) == 1
+
+    def test_gui_worker_queue_completes_without_tcl_deadlock(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import time
+        import tkinter as tk
+        import gui.app as gui_app
+
+        img_path = tmp_path / "gui_sample.png"
+        Image.new("RGB", (64, 64), (20, 40, 60)).save(img_path)
+
+        monkeypatch.setattr(gui_app, "load_detector_model", lambda *a, **k: object())
+        monkeypatch.setattr(
+            gui_app,
+            "predict_image",
+            lambda p, threshold=0.5: {
+                "label": "DEEPFAKE" if 0.85 >= threshold else "REAL",
+                "confidence": 0.85 if 0.85 >= threshold else 0.15,
+                "raw_score": 0.85,
+                "threshold": threshold,
+            },
+        )
+
+        root = tk.Tk()
+        root.withdraw()
+        app = gui_app.DeepfakeApp(root, preload_model=True)
+        app.analyze_image(img_path)
+
+        deadline = time.time() + 5.0
+        while (app._last_raw_score is None or app._busy) and time.time() < deadline:
+            root.update()
+            time.sleep(0.02)
+
+        assert app._busy is False
+        assert app._last_raw_score == pytest.approx(0.85)
+        assert app.verdict_badge.cget("text") == "DEEPFAKE DETECTED"
+        app.threshold_var.set(0.90)
+        app._on_threshold_change("0.90")
+        assert app.verdict_badge.cget("text") == "REAL IMAGE"
+        app.close()

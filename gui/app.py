@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import sys
 import threading
 import tkinter as tk
@@ -38,18 +39,27 @@ class DeepfakeApp:
         self._photo_image: Optional[ImageTk.PhotoImage] = None
         self._busy = False
         self._closing = threading.Event()
+        self._ui_queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._poll_after_id: Optional[str] = None
         self._current_image_path: Optional[Path] = None
         self._last_raw_score: Optional[float] = None
         self.threshold_var = tk.DoubleVar(value=0.50)
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._build_ui()
+        self._poll_after_id = self.root.after(25, self._drain_ui_queue)
         if preload_model:
             self._start_model_preload()
 
     def close(self) -> None:
         """Signal background threads to stop scheduling UI callbacks and close cleanly."""
         self._closing.set()
+        if self._poll_after_id is not None:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except (tk.TclError, RuntimeError):
+                pass
+            self._poll_after_id = None
         try:
             self.root.destroy()
         except (tk.TclError, RuntimeError):
@@ -234,22 +244,36 @@ class DeepfakeApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _schedule_ui(self, callback: Any) -> None:
+        """Queue a callback from any background thread for main-thread execution."""
         if self._closing.is_set():
             return
+        self._ui_queue.put(callback)
 
-        def _safe_callback() -> None:
-            if self._closing.is_set():
-                return
-            try:
-                if self.root.winfo_exists():
-                    callback()
-            except (tk.TclError, RuntimeError):
-                pass
-
+    def _drain_ui_queue(self) -> None:
+        """Drain queued worker callbacks safely on the Tkinter main thread."""
+        if self._closing.is_set():
+            return
         try:
-            self.root.after(0, _safe_callback)
-        except (tk.TclError, RuntimeError):
+            if not self.root.winfo_exists():
+                return
+            while True:
+                callback = self._ui_queue.get_nowait()
+                if self._closing.is_set():
+                    return
+                try:
+                    callback()
+                except (tk.TclError, RuntimeError):
+                    pass
+        except queue.Empty:
             pass
+        except (tk.TclError, RuntimeError):
+            return
+
+        if not self._closing.is_set():
+            try:
+                self._poll_after_id = self.root.after(25, self._drain_ui_queue)
+            except (tk.TclError, RuntimeError):
+                self._poll_after_id = None
 
     def browse_image(self) -> None:
         if self._busy:
@@ -292,14 +316,14 @@ class DeepfakeApp:
             self._handle_error("Invalid Image", exc)
             return
 
+        initial_threshold = float(self.threshold_var.get())
         self._current_image_path = image_path
         self._last_raw_score = None
         self._set_busy(True, f"Analyzing {image_path.name}...")
 
         def _worker() -> None:
             try:
-                current_threshold = float(self.threshold_var.get())
-                result = predict_image(image_path, threshold=current_threshold)
+                result = predict_image(image_path, threshold=initial_threshold)
                 # Re-evaluate against the latest slider value on the UI thread in case it moved mid-inference.
                 def _apply_latest(raw: float = float(result["raw_score"])) -> None:
                     live_threshold = float(self.threshold_var.get())
