@@ -13,9 +13,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageTk
 
 from predict import load_detector_model, predict_image
+from utils.preprocessing import normalize_pil_to_rgb
 
 PREVIEW_SIZE = (300, 300)
 FILE_TYPES = [
@@ -36,12 +37,23 @@ class DeepfakeApp:
 
         self._photo_image: Optional[ImageTk.PhotoImage] = None
         self._busy = False
+        self._closing = threading.Event()
         self._current_image_path: Optional[Path] = None
+        self._last_raw_score: Optional[float] = None
         self.threshold_var = tk.DoubleVar(value=0.50)
 
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._build_ui()
         if preload_model:
             self._start_model_preload()
+
+    def close(self) -> None:
+        """Signal background threads to stop scheduling UI callbacks and close cleanly."""
+        self._closing.set()
+        try:
+            self.root.destroy()
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _build_ui(self) -> None:
         style = ttk.Style()
@@ -194,6 +206,19 @@ class DeepfakeApp:
     def _on_threshold_change(self, _value: str) -> None:
         threshold = float(self.threshold_var.get())
         self.threshold_title.config(text=f"Decision Threshold: {threshold:.2f}")
+        if not self._busy and self._last_raw_score is not None:
+            raw_score = self._last_raw_score
+            is_deepfake = raw_score >= threshold
+            label = "DEEPFAKE" if is_deepfake else "REAL"
+            confidence = raw_score if is_deepfake else (1.0 - raw_score)
+            self._apply_result(
+                {
+                    "label": label,
+                    "confidence": float(confidence),
+                    "raw_score": raw_score,
+                    "threshold": threshold,
+                }
+            )
 
     def _start_model_preload(self) -> None:
         self.status_var.set("Loading TensorFlow model in background...")
@@ -208,10 +233,21 @@ class DeepfakeApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _schedule_ui(self, callback: Any) -> None:
+        if self._closing.is_set():
+            return
+
+        def _safe_callback() -> None:
+            if self._closing.is_set():
+                return
+            try:
+                if self.root.winfo_exists():
+                    callback()
+            except (tk.TclError, RuntimeError):
+                pass
+
         try:
-            if self.root.winfo_exists():
-                self.root.after(0, callback)
-        except tk.TclError:
+            self.root.after(0, _safe_callback)
+        except (tk.TclError, RuntimeError):
             pass
 
     def browse_image(self) -> None:
@@ -224,10 +260,17 @@ class DeepfakeApp:
         if file_path:
             self.analyze_image(Path(file_path))
 
+    def _clear_preview(self, message: str = "No image selected\n\nClick 'Browse Image' to analyze a file") -> None:
+        self._photo_image = None
+        try:
+            self.preview_label.configure(image="", text=message)
+        except (tk.TclError, RuntimeError):
+            pass
+
     def _render_preview(self, image_path: Path) -> None:
         with Image.open(image_path) as img:
             img.load()
-            oriented = ImageOps.exif_transpose(img).convert("RGB")
+            oriented = normalize_pil_to_rgb(img)
             oriented.thumbnail(PREVIEW_SIZE, Image.Resampling.LANCZOS)
             photo = ImageTk.PhotoImage(oriented)
 
@@ -236,20 +279,40 @@ class DeepfakeApp:
 
     def analyze_image(self, image_path: Path) -> None:
         """Render the image preview and run model inference on a worker thread."""
+        if self._busy or self._closing.is_set():
+            return
+
         try:
             self._render_preview(image_path)
         except Exception as exc:
+            self._current_image_path = None
+            self._last_raw_score = None
+            self._clear_preview("Invalid or unreadable image")
             self._handle_error("Invalid Image", exc)
             return
 
         self._current_image_path = image_path
+        self._last_raw_score = None
         self._set_busy(True, f"Analyzing {image_path.name}...")
-        threshold = float(self.threshold_var.get())
 
         def _worker() -> None:
             try:
-                result = predict_image(image_path, threshold=threshold)
-                self._schedule_ui(lambda res=result: self._apply_result(res))
+                current_threshold = float(self.threshold_var.get())
+                result = predict_image(image_path, threshold=current_threshold)
+                # Re-evaluate against the latest slider value on the UI thread in case it moved mid-inference.
+                def _apply_latest(raw: float = float(result["raw_score"])) -> None:
+                    live_threshold = float(self.threshold_var.get())
+                    is_df = raw >= live_threshold
+                    self._apply_result(
+                        {
+                            "label": "DEEPFAKE" if is_df else "REAL",
+                            "confidence": raw if is_df else (1.0 - raw),
+                            "raw_score": raw,
+                            "threshold": live_threshold,
+                        }
+                    )
+
+                self._schedule_ui(_apply_latest)
             except Exception as exc:
                 self._schedule_ui(lambda err=exc: self._handle_error("Prediction Error", err))
             finally:
@@ -260,43 +323,50 @@ class DeepfakeApp:
     def _set_busy(self, busy: bool, status_text: Optional[str] = None) -> None:
         self._busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
-        self.browse_button.config(state=state)
-        if busy:
-            self.verdict_badge.config(text="ANALYZING...", bg="#475569", fg="#f8fafc")
-            self.confidence_bar["value"] = 0
-        if status_text is not None:
-            self.status_var.set(status_text)
+        try:
+            self.browse_button.config(state=state)
+            if busy:
+                self.verdict_badge.config(text="ANALYZING...", bg="#475569", fg="#f8fafc")
+                self.confidence_bar["value"] = 0
+            if status_text is not None:
+                self.status_var.set(status_text)
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _apply_result(self, result: Dict[str, Any]) -> None:
         label = result["label"]
         confidence = float(result["confidence"])
         raw_score = float(result["raw_score"])
         threshold = float(result["threshold"])
+        self._last_raw_score = raw_score
 
-        if label == "DEEPFAKE":
-            self.verdict_badge.config(text="DEEPFAKE DETECTED", bg="#dc2626", fg="#ffffff")
-        else:
-            self.verdict_badge.config(text="REAL IMAGE", bg="#16a34a", fg="#ffffff")
+        try:
+            if label == "DEEPFAKE":
+                self.verdict_badge.config(text="DEEPFAKE DETECTED", bg="#dc2626", fg="#ffffff")
+            else:
+                self.verdict_badge.config(text="REAL IMAGE", bg="#16a34a", fg="#ffffff")
 
-        self.confidence_bar["value"] = round(confidence * 100, 2)
-        self.result_details.config(
-            text=(
-                f"Confidence: {confidence * 100:.2f}%\n"
-                f"Raw Deepfake Score: {raw_score:.4f}  |  Threshold: {threshold:.2f}"
+            self.confidence_bar["value"] = round(confidence * 100, 2)
+            self.result_details.config(
+                text=(
+                    f"Confidence: {confidence * 100:.2f}%\n"
+                    f"Raw Deepfake Score: {raw_score:.4f}  |  Threshold: {threshold:.2f}"
+                )
             )
-        )
-        if self._current_image_path is not None:
-            self.status_var.set(f"Completed: {self._current_image_path.name} -> {label}")
+            if self._current_image_path is not None:
+                self.status_var.set(f"Completed: {self._current_image_path.name} -> {label}")
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _handle_error(self, title: str, exc: Exception) -> None:
-        self.verdict_badge.config(text="ERROR", bg="#b45309", fg="#ffffff")
-        self.confidence_bar["value"] = 0
-        self.result_details.config(text=str(exc))
-        self.status_var.set(f"{title}: {exc}")
         try:
+            self.verdict_badge.config(text="ERROR", bg="#b45309", fg="#ffffff")
+            self.confidence_bar["value"] = 0
+            self.result_details.config(text=str(exc))
+            self.status_var.set(f"{title}: {exc}")
             if self.root.winfo_exists():
                 messagebox.showerror(title, str(exc))
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             pass
 
 

@@ -22,6 +22,34 @@ def _validate_target_size(target_size: Tuple[int, int]) -> Tuple[int, int]:
     return int(target_size[0]), int(target_size[1])
 
 
+def normalize_pil_to_rgb(image: Image.Image) -> Image.Image:
+    """Normalize EXIF orientation, 16-bit depth, and alpha transparency into an 8-bit RGB image."""
+    transposed = ImageOps.exif_transpose(image)
+
+    # Scale 16-bit/32-bit integer grayscale channels cleanly to 8-bit instead of clamping >255.
+    if transposed.mode in {"I;16", "I;16L", "I;16B", "I"}:
+        arr = np.asarray(transposed, dtype=np.float32)
+        if transposed.mode.startswith("I;16"):
+            arr = np.clip(arr / 257.0, 0.0, 255.0)
+        else:
+            max_val = float(np.max(arr)) if arr.size else 0.0
+            if max_val > 255.0:
+                arr = np.clip((arr / max_val) * 255.0, 0.0, 255.0)
+            else:
+                arr = np.clip(arr, 0.0, 255.0)
+        return Image.fromarray(arr.astype(np.uint8), mode="L").convert("RGB")
+
+    # Composite alpha-bearing or palette-transparent images onto white so hidden RGB behind alpha=0 does not leak.
+    if transposed.mode in {"RGBA", "LA", "PA"} or (
+        transposed.mode == "P" and "transparency" in transposed.info
+    ):
+        rgba = transposed.convert("RGBA")
+        white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(white_bg, rgba).convert("RGB")
+
+    return transposed.convert("RGB")
+
+
 def preprocess_pil_image(
     image: Image.Image,
     target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
@@ -32,9 +60,7 @@ def preprocess_pil_image(
     RGB channel order, 224x224 bilinear resize, and ``(pixel / 127.5) - 1.0`` scaling.
     """
     width, height = _validate_target_size(target_size)
-
-    transposed = ImageOps.exif_transpose(image)
-    rgb_image = transposed.convert("RGB")
+    rgb_image = normalize_pil_to_rgb(image)
     resized = rgb_image.resize((width, height), Image.Resampling.BILINEAR)
 
     array = np.asarray(resized, dtype=np.float32)
@@ -72,5 +98,5 @@ def load_and_preprocess_image(
         with Image.open(path) as img:
             img.load()
             return preprocess_pil_image(img, target_size=target_size)
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
         raise ValueError(f"Could not decode image '{path}': {exc}") from exc

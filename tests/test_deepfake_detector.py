@@ -229,5 +229,68 @@ class TestGUI:
 
             app._render_preview(SAMPLE_IMAGE)
             assert app._photo_image is not None
+
+            # Verify live slider re-evaluation and safe close during active state.
+            app._last_raw_score = 0.75
+            app.threshold_var.set(0.90)
+            app._on_threshold_change("0.90")
+            assert app.verdict_badge.cget("text") == "REAL IMAGE"
+            app.close()
+            assert app._closing.is_set()
         finally:
-            root.destroy()
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+
+
+class TestRegressionFixes:
+    def test_16bit_png_scales_instead_of_clamping(self, tmp_path: Path) -> None:
+        gradient = np.linspace(0, 65535, 224 * 224, dtype=np.uint16).reshape((224, 224))
+        path = tmp_path / "grad16.png"
+        Image.fromarray(gradient).save(path)
+
+        tensor = load_and_preprocess_image(path)
+        assert float(tensor.min()) < -0.95
+        assert float(tensor.max()) > 0.95
+        # Verify pixels aren't all saturated near +1.0 (only the bright half > 0.5).
+        assert float((tensor > 0.95).mean()) < 0.15
+
+    def test_rgba_transparent_pixels_composite_onto_white(self, tmp_path: Path) -> None:
+        arr = np.zeros((32, 32, 4), dtype=np.uint8)
+        arr[:, :, 0] = 255  # hidden red behind alpha=0
+        arr[:, :, 3] = 0
+        path = tmp_path / "hidden_rgba.png"
+        Image.fromarray(arr, mode="RGBA").save(path)
+
+        tensor = load_and_preprocess_image(path)
+        assert np.allclose(tensor[0, 0, 0], [1.0, 1.0, 1.0], atol=1e-4)
+
+    def test_decompression_bomb_wraps_as_value_error(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        path = tmp_path / "tiny.png"
+        Image.new("RGB", (10, 10), (10, 20, 30)).save(path)
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 40)
+        with pytest.raises(ValueError, match="Could not decode image"):
+            load_and_preprocess_image(path)
+
+    def test_concurrent_model_load_uses_lock(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import concurrent.futures
+        import time
+        import predict
+
+        calls = 0
+
+        def fake_loader(path: Path) -> str:
+            nonlocal calls
+            calls += 1
+            time.sleep(0.05)
+            return f"loaded:{path.name}"
+
+        monkeypatch.setattr(predict, "_MODEL_CACHE", {})
+        monkeypatch.setattr(predict, "_load_model_uncached", fake_loader)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: predict.load_detector_model(), range(4)))
+
+        assert calls == 1
+        assert len(set(results)) == 1

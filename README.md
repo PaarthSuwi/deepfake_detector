@@ -30,7 +30,7 @@ deepfake_detector/
 ## Model & Preprocessing Details
 - **Architecture**: `model/deepfake_model.h5` is a Keras `Sequential` classifier built on a `MobileNetV2` (`alpha=0.35`, `224x224x3`) backbone followed by `GlobalAveragePooling2D`, `Dense(100, relu)`, and `Dense(2, softmax)`.
 - **Class Semantics**: Two-class softmax output where index `0` corresponds to `REAL` and index `1` corresponds to `DEEPFAKE` (`raw_score = P(deepfake)`).
-- **Preprocessing (`utils/preprocessing.py`)**: Images are EXIF-oriented, converted to RGB, resized to `224x224` (bilinear), and normalized to `[-1.0, 1.0]` via `(pixel / 127.5) - 1.0` to match the MobileNetV2 input range.
+- **Preprocessing (`utils/preprocessing.py`)**: Images are EXIF-oriented, 16-bit grayscale inputs are scaled cleanly to 8-bit, transparent `RGBA`/`P` images are alpha-composited onto a white background, converted to RGB, resized to `224x224` (bilinear), and normalized to `[-1.0, 1.0]` via `(pixel / 127.5) - 1.0`.
 - **Legacy Keras 2.4 H5 Compatibility**: `predict.py` automatically handles loading legacy Keras 2.4 nested Teachable Machine `.h5` exports under modern TensorFlow 2.16+ / Keras 3 environments without requiring external model conversion.
 
 ## Setup

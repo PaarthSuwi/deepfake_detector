@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -26,6 +27,7 @@ from utils.preprocessing import (
 
 DEFAULT_MODEL_PATH = REPO_ROOT / "model" / "deepfake_model.h5"
 _MODEL_CACHE: Dict[Path, Any] = {}
+_MODEL_LOCK = threading.Lock()
 
 
 def _import_tensorflow():
@@ -187,8 +189,18 @@ def load_detector_model(
     if not resolved_path.is_file():
         raise ValueError(f"Model path is not a file: {resolved_path}")
 
-    if use_cache and resolved_path in _MODEL_CACHE:
-        return _MODEL_CACHE[resolved_path]
+    if use_cache:
+        with _MODEL_LOCK:
+            if resolved_path in _MODEL_CACHE:
+                return _MODEL_CACHE[resolved_path]
+            model = _load_model_uncached(resolved_path)
+            _MODEL_CACHE[resolved_path] = model
+            return model
+
+    return _load_model_uncached(resolved_path)
+
+
+def _load_model_uncached(resolved_path: Path) -> Any:
 
     tf = _import_tensorflow()
 
@@ -216,8 +228,6 @@ def load_detector_model(
     except (TypeError, ValueError):
         model = _load_legacy_teachable_machine_h5(tf, resolved_path)
 
-    if use_cache:
-        _MODEL_CACHE[resolved_path] = model
     return model
 
 
